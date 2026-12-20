@@ -1,0 +1,62 @@
+{
+    "name": "paymos/fusio-adapter-paymos",
+    "description": "Official Paymos crypto payment gateway adapter for Fusio API Management with Merchant API v1 signing, SSRF protection, webhook verification, and monotonic invoice reconciliation.",
+    "type": "library",
+    "license": "MIT",
+    "homepage": "https://paymos.io",
+    "keywords": [
+        "fusio-adapter",
+        "fusio",
+        "paymos",
+        "crypto-payments",
+        "stablecoins",
+        "webhooks",
+        "api-gateway"
+    ],
+    "authors": [
+        {
+            "name": "Paymos Labs",
+            "email": "support@paymos.io",
+            "homepage": "https://paymos.io"
+        }
+    ],
+    "support": {
+        "docs": "https://paymos.io/docs/overview",
+        "issues": "https://github.com/Paymos-labs/fusio-adapter-paymos/issues",
+        "source": "https://github.com/Paymos-labs/fusio-adapter-paymos"
+    },
+    "require": {
+        "php": ">=8.2",
+        "ext-curl": "*",
+        "ext-json": "*",
+        "ext-mbstring": "*",
+        "fusio/engine": "^6.0"
+    },
+    "conflict": {
+        "fusio/engine": ">=6.7.0 <6.10.0"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.5 || ^12.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Paymos\\Fusio\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Paymos\\Fusio\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "fusio": {
+            "adapter": "Paymos\\Fusio\\Adapter"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "scripts": {
+        "test": "phpunit"
+    }
+}

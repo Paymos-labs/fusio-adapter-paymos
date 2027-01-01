@@ -4,6 +4,10 @@ All notable changes to `paymos/fusio-adapter-paymos` are documented in this file
 
 ## [Unreleased]
 
+## [1.0.2] - 2027-01-01
+
+- fix(plugins): sync fusio contract routes, exclude lume CHANGELOG from deno fmt, gate reqnroll NuGet publish
+
 ## [1.0.1] - 2027-01-01
 
 - fix(plugins): normalize LF contract SHA-256 across 38 plugins and dynamic POM JAR versions in 8 Java CIs

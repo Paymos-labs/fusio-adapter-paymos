@@ -31,12 +31,16 @@ final class PaymosSigner
      */
     private const ROUTE_TABLE = [
         ['pattern' => '/\A\/v1\/time\z/', 'methods' => ['GET'], 'role' => 'unsigned', 'sandbox_only' => false],
+        ['pattern' => '/\A\/v1\/catalog\z/', 'methods' => ['GET'], 'role' => 'unsigned', 'sandbox_only' => false],
+        ['pattern' => '/\A\/v1\/rates\z/', 'methods' => ['GET'], 'role' => 'unsigned', 'sandbox_only' => false],
+        ['pattern' => '/\A\/v1\/projects\/[A-Za-z0-9_-]{1,128}\/payment-methods\z/', 'methods' => ['GET'], 'role' => 'payment', 'sandbox_only' => false],
         ['pattern' => '/\A\/v1\/balances\z/', 'methods' => ['GET'], 'role' => 'payout', 'sandbox_only' => false],
         ['pattern' => '/\A\/v1\/invoices\z/', 'methods' => ['GET', 'POST'], 'role' => 'payment', 'sandbox_only' => false],
         ['pattern' => '/\A\/v1\/invoices\/[A-Za-z0-9_-]{1,128}\z/', 'methods' => ['GET'], 'role' => 'payment', 'sandbox_only' => false],
         ['pattern' => '/\A\/v1\/invoices\/[A-Za-z0-9_-]{1,128}\/cancel\z/', 'methods' => ['POST'], 'role' => 'payment', 'sandbox_only' => false],
         ['pattern' => '/\A\/v1\/invoices\/[A-Za-z0-9_-]{1,128}\/confirm-payment\z/', 'methods' => ['POST'], 'role' => 'payment', 'sandbox_only' => false],
         ['pattern' => '/\A\/v1\/withdrawals\z/', 'methods' => ['GET', 'POST'], 'role' => 'payout', 'sandbox_only' => false],
+        ['pattern' => '/\A\/v1\/withdrawals\/estimate\z/', 'methods' => ['POST'], 'role' => 'payout', 'sandbox_only' => false],
         ['pattern' => '/\A\/v1\/withdrawals\/[A-Za-z0-9_-]{1,128}\z/', 'methods' => ['GET'], 'role' => 'payout', 'sandbox_only' => false],
         ['pattern' => '/\A\/v1\/withdrawals\/[A-Za-z0-9_-]{1,128}\/cancel\z/', 'methods' => ['POST'], 'role' => 'payout', 'sandbox_only' => false],
         ['pattern' => '/\A\/v1\/refunds\z/', 'methods' => ['GET', 'POST'], 'role' => 'payment', 'sandbox_only' => false],

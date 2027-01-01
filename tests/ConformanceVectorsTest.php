@@ -223,7 +223,11 @@ final class ConformanceVectorsTest extends TestCase
         // Verify all contract resources pass PaymosSigner route allowlist
         foreach ($this->contract['resources'] as $group => $endpoints) {
             foreach ($endpoints as $ep) {
-                $path = str_replace('{id}', 'inv_74BPZFhr9qy9Uz2fbRkdJX', $ep['path']);
+                $path = str_replace(
+                    ['{id}', '{project_id}'],
+                    ['inv_74BPZFhr9qy9Uz2fbRkdJX', 'prj_74BPZFhr9qy9Uz2fbRkdJX'],
+                    $ep['path'],
+                );
                 $route = PaymosSigner::validateRoute($ep['method'], $path);
                 self::assertContains($route['role'], ['unsigned', 'payment', 'payout'], "Group {$group}");
             }

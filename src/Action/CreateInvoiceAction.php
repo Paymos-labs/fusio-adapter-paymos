@@ -8,6 +8,7 @@ use Fusio\Engine\ActionAbstract;
 use Fusio\Engine\ContextInterface;
 use Fusio\Engine\Form\BuilderInterface;
 use Fusio\Engine\Form\ElementFactoryInterface;
+use Fusio\Engine\Model\UserInterface;
 use Fusio\Engine\ParametersInterface;
 use Fusio\Engine\Request\HttpRequestContext;
 use Fusio\Engine\RequestInterface;
@@ -17,6 +18,7 @@ use Paymos\Fusio\PaymosApiException;
 use Paymos\Fusio\PaymosCatalog;
 use Paymos\Fusio\PaymosClient;
 use Paymos\Fusio\PaymosException;
+use Paymos\Fusio\PaymosInvoiceReconciler;
 use Paymos\Fusio\PaymosJsonGuard;
 use Paymos\Fusio\PaymosProblemDetails;
 use Paymos\Fusio\PaymosRedirectException;
@@ -76,27 +78,143 @@ final class CreateInvoiceAction extends ActionAbstract
                 );
             }
 
-            $extracted = self::extractPayload($request);
-            if ($extracted['too_large']) {
+            $rawStream = self::readHttpBodyIfPresent($request);
+            if ($rawStream['too_large']) {
                 return $this->problemResponse(
                     PaymosProblemDetails::fromError(413, 'payload_too_large', 'Request payload exceeds the 1 MiB maximum allowed size.'),
                     ['Connection' => 'close'],
                 );
             }
-            $payload = $extracted['payload'];
+
+            $allowUnauthenticated = $configuration->get('allow_unauthenticated') === true;
+            $authenticatedUserId = self::resolveAuthenticatedUserId($context->getUser());
+            if (!$allowUnauthenticated && $authenticatedUserId === null) {
+                return $this->problemResponse(
+                    PaymosProblemDetails::fromError(
+                        401,
+                        'authentication_required',
+                        'An authenticated Fusio user is required to create a Paymos invoice.',
+                    )
+                );
+            }
+
+            $payload = self::extractPayload($request, $rawStream['body']);
             if ($payload === null) {
                 return $this->problemResponse(
                     PaymosProblemDetails::fromError(400, 'invalid_payload', 'Request body must be a valid JSON object.')
                 );
             }
 
+            $configuredProjectId = null;
             $configProjectId = $configuration->get('project_id');
-            if (
+            if (is_string($configProjectId) && trim($configProjectId) !== '') {
+                $configuredProjectId = trim($configProjectId);
+            } elseif ($client->config()->projectId !== null && trim($client->config()->projectId) !== '') {
+                $configuredProjectId = trim($client->config()->projectId);
+            }
+
+            $allowProjectIdOverride = $configuration->get('allow_project_id_override') === true;
+            if (!$allowProjectIdOverride) {
+                if (array_key_exists('project_id', $payload) && $payload['project_id'] !== null) {
+                    if (!is_string($payload['project_id'])) {
+                        return $this->problemResponse(
+                            PaymosProblemDetails::fromError(
+                                403,
+                                'forbidden_project_id',
+                                'Overriding project_id is not permitted by this action configuration.',
+                            )
+                        );
+                    }
+                    $providedProjectId = trim($payload['project_id']);
+                    if ($providedProjectId !== '' && ($configuredProjectId === null || $providedProjectId !== $configuredProjectId)) {
+                        return $this->problemResponse(
+                            PaymosProblemDetails::fromError(
+                                403,
+                                'forbidden_project_id',
+                                'Overriding project_id is not permitted by this action configuration.',
+                            )
+                        );
+                    }
+                }
+                if ($configuredProjectId !== null) {
+                    $payload['project_id'] = $configuredProjectId;
+                }
+            } elseif (
                 (!isset($payload['project_id']) || $payload['project_id'] === null || $payload['project_id'] === '')
-                && is_string($configProjectId)
-                && trim($configProjectId) !== ''
+                && $configuredProjectId !== null
             ) {
-                $payload['project_id'] = trim($configProjectId);
+                $payload['project_id'] = $configuredProjectId;
+            }
+
+            $resolvedConfiguredFee = self::resolveConfiguredFeePercent($configuration->get('customer_fee_percent'));
+            $allowCustomerFeeOverride = $configuration->get('allow_customer_fee_override') === true;
+            if (!$allowCustomerFeeOverride) {
+                if (array_key_exists('customer_fee_percent', $payload) && $payload['customer_fee_percent'] !== null) {
+                    $callerFee = $payload['customer_fee_percent'];
+                    $matchesConfigured = $resolvedConfiguredFee !== null
+                        && is_int($callerFee)
+                        && $callerFee === $resolvedConfiguredFee;
+                    if (!$matchesConfigured) {
+                        return $this->problemResponse(
+                            PaymosProblemDetails::fromError(
+                                403,
+                                'forbidden_customer_fee_percent',
+                                'Overriding customer_fee_percent is not permitted by this action configuration.',
+                            )
+                        );
+                    }
+                }
+                if ($resolvedConfiguredFee !== null) {
+                    $payload['customer_fee_percent'] = $resolvedConfiguredFee;
+                }
+            } elseif (
+                (!array_key_exists('customer_fee_percent', $payload) || $payload['customer_fee_percent'] === null)
+                && $resolvedConfiguredFee !== null
+            ) {
+                $payload['customer_fee_percent'] = $resolvedConfiguredFee;
+            }
+
+            $allowClientIdOverride = $configuration->get('allow_client_id_override') === true;
+            if ($authenticatedUserId !== null && !$allowClientIdOverride) {
+                if (array_key_exists('client_id', $payload) && $payload['client_id'] !== null) {
+                    if (
+                        !is_string($payload['client_id'])
+                        || (trim($payload['client_id']) !== '' && trim($payload['client_id']) !== $authenticatedUserId)
+                    ) {
+                        return $this->problemResponse(
+                            PaymosProblemDetails::fromError(
+                                403,
+                                'forbidden_client_id',
+                                'client_id must match the authenticated Fusio user.',
+                            )
+                        );
+                    }
+                }
+                $payload['client_id'] = $authenticatedUserId;
+            }
+
+            $allowExternalOrderIdOverride = $configuration->get('allow_external_order_id_override') === true;
+            if (
+                $authenticatedUserId !== null
+                && !$allowExternalOrderIdOverride
+                && array_key_exists('external_order_id', $payload)
+                && is_string($payload['external_order_id'])
+            ) {
+                $validatedOrderId = PaymosInvoiceReconciler::validateExternalOrderId(
+                    $payload['external_order_id'],
+                    PaymosInvoiceReconciler::MAX_ID_LENGTH,
+                    true,
+                );
+                $prefix = 'u' . $authenticatedUserId . '_';
+                if (!str_starts_with($validatedOrderId, $prefix)) {
+                    $scoped = $prefix . $validatedOrderId;
+                    if (mb_strlen($scoped, 'UTF-8') > PaymosInvoiceReconciler::MAX_ID_LENGTH) {
+                        $scoped = rtrim(mb_substr($scoped, 0, PaymosInvoiceReconciler::MAX_ID_LENGTH, 'UTF-8'));
+                    }
+                    $payload['external_order_id'] = $scoped;
+                } else {
+                    $payload['external_order_id'] = $validatedOrderId;
+                }
             }
 
             $invoice = $client->createInvoice($payload);
@@ -146,44 +264,83 @@ final class CreateInvoiceAction extends ActionAbstract
     }
 
     /**
-     * @return array{payload: array<string, mixed>|null, too_large: bool}
+     * @return array{body: ?string, too_large: bool}
      */
-    private static function extractPayload(RequestInterface $request): array
+    private static function readHttpBodyIfPresent(RequestInterface $request): array
     {
-        // When an HTTP raw body stream is present, enforce bounded streaming read (<= 1 MiB)
-        // and strict duplicate-key / nesting-depth checks BEFORE relying on any pre-parsed Record.
         $ctx = $request->getContext();
+        if (!$ctx instanceof HttpRequestContext) {
+            return ['body' => null, 'too_large' => false];
+        }
+
+        $streamResult = self::readBoundedPsrStream($ctx->getRequest()->getBody());
+        if ($streamResult['too_large']) {
+            return ['body' => null, 'too_large' => true];
+        }
+
+        return ['body' => $streamResult['body'], 'too_large' => false];
+    }
+
+    private static function resolveAuthenticatedUserId(mixed $user): ?string
+    {
+        if (!$user instanceof UserInterface || $user->isAnonymous()) {
+            return null;
+        }
+        $id = $user->getId();
+        if ($id <= 0) {
+            return null;
+        }
+        $trimmed = trim((string) $id);
+
+        return $trimmed !== '' ? $trimmed : null;
+    }
+
+    private static function resolveConfiguredFeePercent(mixed $raw): ?int
+    {
+        if (is_int($raw)) {
+            return ($raw >= 0 && $raw <= 100) ? $raw : null;
+        }
+        if (is_string($raw) && preg_match('/\A(?:0|[1-9][0-9]*)\z/', trim($raw)) === 1) {
+            $parsed = (int) trim($raw);
+
+            return ($parsed >= 0 && $parsed <= 100) ? $parsed : null;
+        }
+
+        return null;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private static function extractPayload(RequestInterface $request, ?string $streamBody): ?array
+    {
+        // When an HTTP raw body stream is present, enforce strict UTF-8 / duplicate-key /
+        // nesting-depth checks BEFORE relying on any pre-parsed Record.
         $rawHttpBody = null;
-        if ($ctx instanceof HttpRequestContext) {
-            $streamResult = self::readBoundedPsrStream($ctx->getRequest()->getBody());
-            if ($streamResult['too_large']) {
-                return ['payload' => null, 'too_large' => true];
+        if ($streamBody !== null && trim($streamBody) !== '') {
+            $rawHttpBody = $streamBody;
+            if (preg_match('//u', $rawHttpBody) !== 1 || PaymosRedactor::containsRawLoneJsonSurrogate($rawHttpBody)) {
+                throw new InvalidArgumentException('Request body must be valid UTF-8 JSON without lone surrogates.');
             }
-            if (trim($streamResult['body']) !== '') {
-                $rawHttpBody = $streamResult['body'];
-                if (preg_match('//u', $rawHttpBody) !== 1 || PaymosRedactor::containsRawLoneJsonSurrogate($rawHttpBody)) {
-                    throw new InvalidArgumentException('Request body must be valid UTF-8 JSON without lone surrogates.');
-                }
-                PaymosJsonGuard::assertNoDuplicateKeys($rawHttpBody, 16);
-            }
+            PaymosJsonGuard::assertNoDuplicateKeys($rawHttpBody, 16);
         }
 
         $payload = $request->getPayload();
         if ($payload instanceof RecordInterface) {
             $arr = $payload->getAll();
             if ($arr !== []) {
-                return ['payload' => self::normalizeDecodedObject($arr), 'too_large' => false];
+                return self::normalizeDecodedObject($arr);
             }
         } elseif (is_array($payload) && $payload !== []) {
             if (array_is_list($payload)) {
-                return ['payload' => null, 'too_large' => false];
+                return null;
             }
 
-            return ['payload' => self::normalizeDecodedObject($payload), 'too_large' => false];
+            return self::normalizeDecodedObject($payload);
         } elseif (is_object($payload)) {
             $vars = get_object_vars($payload);
             if ($vars !== []) {
-                return ['payload' => self::normalizeDecodedObject($vars), 'too_large' => false];
+                return self::normalizeDecodedObject($vars);
             }
         }
 
@@ -192,14 +349,14 @@ final class CreateInvoiceAction extends ActionAbstract
             try {
                 $decoded = json_decode($rawHttpBody, true, 18, JSON_THROW_ON_ERROR);
             } catch (JsonException) {
-                return ['payload' => null, 'too_large' => false];
+                return null;
             }
             if (is_array($decoded) && !array_is_list($decoded)) {
-                return ['payload' => self::normalizeDecodedObject($decoded), 'too_large' => false];
+                return self::normalizeDecodedObject($decoded);
             }
         }
 
-        return ['payload' => null, 'too_large' => false];
+        return null;
     }
 
     /**

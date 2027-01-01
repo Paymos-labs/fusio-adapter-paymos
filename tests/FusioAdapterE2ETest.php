@@ -7,8 +7,10 @@ namespace Paymos\Fusio\Tests;
 use Fusio\Engine\Action\Runtime;
 use Fusio\Engine\Action\RuntimeInterface;
 use Fusio\Engine\ConnectorInterface;
+use Fusio\Engine\Context;
 use Fusio\Engine\DispatcherInterface;
 use Fusio\Engine\Form\Builder;
+use Fusio\Engine\Model\User;
 use Fusio\Engine\Parameters;
 use Fusio\Engine\ProcessorInterface;
 use Fusio\Engine\Response\Factory as ResponseFactory;
@@ -143,8 +145,9 @@ final class FusioAdapterE2ETest extends TestCase
         $transport = new MockTransport();
         $client = $this->makeClient($transport);
         $runtime = $this->makeRuntime($client);
+        $userContext = $this->makeUserContext(42);
 
-        // 1) CreateInvoiceAction success (201)
+        // 1) CreateInvoiceAction success (201) — binds client_id & scopes external_order_id to user 42
         $transport->enqueue(new HttpResponse(201, ['Content-Type' => 'application/json'], json_encode([
             'invoice_id'        => 'inv_fusio_101',
             'project_id'        => 'prj_fusio_1',
@@ -152,11 +155,12 @@ final class FusioAdapterE2ETest extends TestCase
             'is_final'          => false,
             'is_test'           => false,
             'payment_url'       => 'https://pay.paymos.io/i/inv_fusio_101',
-            'external_order_id' => 'WGT_.abc123',
+            'external_order_id' => 'u42_WGT_.abc123',
             'order'             => [
                 'amount'      => '49.99',
                 'currency'    => 'USD',
-                'external_id' => 'WGT_.abc123',
+                'external_id' => 'u42_WGT_.abc123',
+                'client_id'   => '42',
             ],
             'created_at'        => 1750000000,
             'updated_at'        => 1750000000,
@@ -169,11 +173,10 @@ final class FusioAdapterE2ETest extends TestCase
                 'amount'            => '49.99',
                 'currency'          => 'USD',
                 'external_order_id' => 'WGT_.abc123',
-                'client_id'         => 'wgt_client_ok',
             ]),
         );
 
-        $res = $createAction->handle($req, new Parameters(['connection' => 'paymos']), $this->getContext());
+        $res = $createAction->handle($req, new Parameters(['connection' => 'paymos']), $userContext);
         self::assertSame(201, $res->getStatusCode());
         self::assertSame('nosniff', $res->getHeader('X-Content-Type-Options'));
         self::assertSame('no-store', $res->getHeader('Cache-Control'));
@@ -181,7 +184,12 @@ final class FusioAdapterE2ETest extends TestCase
         self::assertIsArray($body);
         self::assertSame('inv_fusio_101', $body['invoice_id']);
         self::assertSame('https://pay.paymos.io/i/inv_fusio_101', $body['payment_url']);
-        self::assertSame('WGT_.abc123', $body['external_order_id']);
+        self::assertSame('u42_WGT_.abc123', $body['external_order_id']);
+
+        $sentPayload = json_decode($transport->requests[0]['body'], true, 16, JSON_THROW_ON_ERROR);
+        self::assertSame('42', $sentPayload['client_id']);
+        self::assertSame('prj_fusio_1', $sentPayload['project_id']);
+        self::assertSame('u42_WGT_.abc123', $sentPayload['external_order_id']);
 
         // 2) CreateInvoiceAction rejects lowercase wgt_ external_order_id with RFC 9457 400
         $badReq = $this->getRequest(
@@ -192,20 +200,23 @@ final class FusioAdapterE2ETest extends TestCase
                 'external_order_id' => 'wgt_blocked',
             ]),
         );
-        $badRes = $createAction->handle($badReq, new Parameters(['connection' => 'paymos']), $this->getContext());
+        $badRes = $createAction->handle($badReq, new Parameters(['connection' => 'paymos']), $userContext);
         self::assertSame(400, $badRes->getStatusCode());
         self::assertSame('application/problem+json; charset=utf-8', $badRes->getHeader('Content-Type'));
         self::assertSame('nosniff', $badRes->getHeader('X-Content-Type-Options'));
         self::assertSame('no-store', $badRes->getHeader('Cache-Control'));
         self::assertSame('validation_error', $badRes->getBody()['code']);
 
-        // 3) GetInvoiceAction succeeds with valid checkout URL and fails closed (502) on forged checkout URL
+        // 3) GetInvoiceAction succeeds with valid checkout URL for owner and fails closed (502) on forged checkout URL
         $transport->enqueue(new HttpResponse(200, ['Content-Type' => 'application/json'], json_encode([
             'invoice_id'          => 'inv_fusio_101',
             'status'              => 'paid',
             'is_final'            => true,
             'is_test'             => false,
             'hosted_checkout_url' => 'https://checkout.paymos.io/invoice/inv_fusio_101',
+            'order'               => [
+                'client_id' => '42',
+            ],
             'payment'             => [
                 'network'  => 'TRC20',
                 'chain_id' => 728126428,
@@ -219,7 +230,7 @@ final class FusioAdapterE2ETest extends TestCase
         $getRes = $getAction->handle(
             $this->getRequest('GET', ['id' => 'inv_fusio_101']),
             new Parameters(['connection' => 'paymos']),
-            $this->getContext(),
+            $userContext,
         );
         self::assertSame(200, $getRes->getStatusCode());
         self::assertSame('paid', $getRes->getBody()['status']);
@@ -231,16 +242,167 @@ final class FusioAdapterE2ETest extends TestCase
             'is_final'    => false,
             'is_test'     => false,
             'payment_url' => 'https://evil.example.com/i/inv_fusio_101',
+            'order'       => ['client_id' => '42'],
         ], JSON_THROW_ON_ERROR)));
 
         $forgedRes = $getAction->handle(
             $this->getRequest('GET', ['id' => 'inv_fusio_101']),
             new Parameters(['connection' => 'paymos']),
-            $this->getContext(),
+            $userContext,
         );
         self::assertSame(502, $forgedRes->getStatusCode());
         self::assertSame('application/problem+json; charset=utf-8', $forgedRes->getHeader('Content-Type'));
         self::assertSame('invalid_upstream_response', $forgedRes->getBody()['code']);
+    }
+
+    public function testCreateAndGetInvoiceActionsEnforceAuthOwnershipAndParameterLocks(): void
+    {
+        $transport = new MockTransport();
+        $client = $this->makeClient($transport);
+        $runtime = $this->makeRuntime($client);
+        $createAction = new CreateInvoiceAction($runtime);
+        $getAction = new GetInvoiceAction($runtime);
+        $params = new Parameters(['connection' => 'paymos']);
+
+        $anonContext = $this->makeUserContext(0, true);
+        $user42Context = $this->makeUserContext(42);
+
+        // Anonymous calls fail closed with RFC 9457 401 and zero upstream requests
+        $anonCreate = $createAction->handle(
+            $this->getRequest('POST', [], [], [], Record::fromArray([
+                'amount'            => '10.00',
+                'currency'          => 'USD',
+                'external_order_id' => 'ord_anon_1',
+            ])),
+            $params,
+            $anonContext,
+        );
+        self::assertSame(401, $anonCreate->getStatusCode());
+        self::assertSame('application/problem+json; charset=utf-8', $anonCreate->getHeader('Content-Type'));
+        self::assertSame('authentication_required', $anonCreate->getBody()['code']);
+
+        $anonGet = $getAction->handle(
+            $this->getRequest('GET', ['id' => 'inv_fusio_101']),
+            $params,
+            $anonContext,
+        );
+        self::assertSame(401, $anonGet->getStatusCode());
+        self::assertSame('authentication_required', $anonGet->getBody()['code']);
+        self::assertCount(0, $transport->requests);
+
+        // Non-overridable client_id, project_id, and customer_fee_percent fail closed with 403
+        $spoofClient = $createAction->handle(
+            $this->getRequest('POST', [], [], [], Record::fromArray([
+                'amount'            => '10.00',
+                'currency'          => 'USD',
+                'external_order_id' => 'ord_spoof_client',
+                'client_id'         => '99',
+            ])),
+            $params,
+            $user42Context,
+        );
+        self::assertSame(403, $spoofClient->getStatusCode());
+        self::assertSame('forbidden_client_id', $spoofClient->getBody()['code']);
+
+        $spoofProject = $createAction->handle(
+            $this->getRequest('POST', [], [], [], Record::fromArray([
+                'amount'            => '10.00',
+                'currency'          => 'USD',
+                'external_order_id' => 'ord_spoof_project',
+                'project_id'        => 'prj_other_99',
+            ])),
+            $params,
+            $user42Context,
+        );
+        self::assertSame(403, $spoofProject->getStatusCode());
+        self::assertSame('forbidden_project_id', $spoofProject->getBody()['code']);
+
+        $spoofFee = $createAction->handle(
+            $this->getRequest('POST', [], [], [], Record::fromArray([
+                'amount'               => '10.00',
+                'currency'             => 'USD',
+                'external_order_id'    => 'ord_spoof_fee',
+                'customer_fee_percent' => 10,
+            ])),
+            $params,
+            $user42Context,
+        );
+        self::assertSame(403, $spoofFee->getStatusCode());
+        self::assertSame('forbidden_customer_fee_percent', $spoofFee->getBody()['code']);
+        self::assertCount(0, $transport->requests);
+
+        // Already-prefixed external_order_id is not double-prefixed
+        $transport->enqueue(new HttpResponse(201, ['Content-Type' => 'application/json'], json_encode([
+            'invoice_id'        => 'inv_fusio_prefixed',
+            'project_id'        => 'prj_fusio_1',
+            'status'            => 'awaiting_client',
+            'is_final'          => false,
+            'is_test'           => false,
+            'external_order_id' => 'u42_already_scoped',
+            'order'             => ['client_id' => '42', 'amount' => '10.00', 'currency' => 'USD'],
+        ], JSON_THROW_ON_ERROR)));
+        $prefixedRes = $createAction->handle(
+            $this->getRequest('POST', [], [], [], Record::fromArray([
+                'amount'            => '10.00',
+                'currency'          => 'USD',
+                'external_order_id' => 'u42_already_scoped',
+                'client_id'         => '42',
+            ])),
+            $params,
+            $user42Context,
+        );
+        self::assertSame(201, $prefixedRes->getStatusCode());
+        $sentPrefixed = json_decode($transport->requests[0]['body'], true, 16, JSON_THROW_ON_ERROR);
+        self::assertSame('u42_already_scoped', $sentPrefixed['external_order_id']);
+        self::assertSame('42', $sentPrefixed['client_id']);
+
+        // Cross-user invoice read in GetInvoiceAction returns 403 forbidden_invoice_access
+        $transport->enqueue(new HttpResponse(200, ['Content-Type' => 'application/json'], json_encode([
+            'invoice_id' => 'inv_fusio_other',
+            'status'     => 'paid',
+            'is_final'   => true,
+            'is_test'    => false,
+            'order'      => ['client_id' => '99'],
+        ], JSON_THROW_ON_ERROR)));
+        $crossUserGet = $getAction->handle(
+            $this->getRequest('GET', ['id' => 'inv_fusio_other']),
+            $params,
+            $user42Context,
+        );
+        self::assertSame(403, $crossUserGet->getStatusCode());
+        self::assertSame('application/problem+json; charset=utf-8', $crossUserGet->getHeader('Content-Type'));
+        self::assertSame('forbidden_invoice_access', $crossUserGet->getBody()['code']);
+
+        // Invoice with missing order.client_id fails closed with 403
+        $transport->enqueue(new HttpResponse(200, ['Content-Type' => 'application/json'], json_encode([
+            'invoice_id' => 'inv_fusio_unowned',
+            'status'     => 'paid',
+            'is_final'   => true,
+            'is_test'    => false,
+        ], JSON_THROW_ON_ERROR)));
+        $unownedGet = $getAction->handle(
+            $this->getRequest('GET', ['id' => 'inv_fusio_unowned']),
+            $params,
+            $user42Context,
+        );
+        self::assertSame(403, $unownedGet->getStatusCode());
+        self::assertSame('forbidden_invoice_access', $unownedGet->getBody()['code']);
+
+        // Explicit opt-in allows cross-user read and override flags when action configuration enables them
+        $transport->enqueue(new HttpResponse(200, ['Content-Type' => 'application/json'], json_encode([
+            'invoice_id' => 'inv_fusio_other',
+            'status'     => 'paid',
+            'is_final'   => true,
+            'is_test'    => false,
+            'order'      => ['client_id' => '99'],
+        ], JSON_THROW_ON_ERROR)));
+        $optInGet = $getAction->handle(
+            $this->getRequest('GET', ['id' => 'inv_fusio_other']),
+            new Parameters(['connection' => 'paymos', 'allow_cross_user_invoice_access' => true]),
+            $user42Context,
+        );
+        self::assertSame(200, $optInGet->getStatusCode());
+        self::assertSame('inv_fusio_other', $optInGet->getBody()['invoice_id']);
     }
 
     public function testVerifyWebhookActionFramingDualSecretReplayReconcileAnd503(): void
@@ -497,6 +659,23 @@ final class FusioAdapterE2ETest extends TestCase
                 @rmdir($tmpDir);
             }
         }
+    }
+
+    private function makeUserContext(int $userId, bool $anonymous = false): Context
+    {
+        $base = $this->getContext();
+        $user = new User(
+            $anonymous,
+            $anonymous ? 0 : $userId,
+            $anonymous ? 0 : 1,
+            $anonymous ? 0 : 1,
+            $anonymous ? 0 : 1,
+            $anonymous ? '' : "User{$userId}",
+            $anonymous ? '' : "user{$userId}@example.com",
+            0,
+        );
+
+        return new Context(34, 'http://127.0.0.1', $base->getApp(), $user);
     }
 
     private function makeClient(MockTransport $transport): PaymosClient

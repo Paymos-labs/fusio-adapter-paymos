@@ -4,6 +4,10 @@ All notable changes to `paymos/fusio-adapter-paymos` are documented in this file
 
 ## [Unreleased]
 
+## [1.0.4] - 2027-01-01
+
+- fix(plugins): enforce fail-closed auth, refund/lock guards, and invoice ownership across 23 plugins
+
 ## [1.0.3] - 2027-01-01
 
 - fix(fusio-adapter-paymos): require payment auth on GET /v1/rates and parameterize unsigned route error

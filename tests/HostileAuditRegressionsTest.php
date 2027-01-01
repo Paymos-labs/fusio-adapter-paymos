@@ -7,7 +7,9 @@ namespace Paymos\Fusio\Tests;
 use Fusio\Engine\Action\Runtime;
 use Fusio\Engine\Action\RuntimeInterface;
 use Fusio\Engine\ConnectorInterface;
+use Fusio\Engine\Context;
 use Fusio\Engine\DispatcherInterface;
+use Fusio\Engine\Model\User;
 use Fusio\Engine\Parameters;
 use Fusio\Engine\ProcessorInterface;
 use Fusio\Engine\Request;
@@ -861,11 +863,12 @@ final class HostileAuditRegressionsTest extends TestCase
         $runtime = $this->makeRuntime($client);
         $createAction = new CreateInvoiceAction($runtime);
         $params = new Parameters(['connection' => 'paymos']);
+        $userContext = $this->makeUserContext(42);
 
         $rDupCreate = $createAction->handle(
             $this->makePsxRequest('POST', '/invoices', ['Content-Type' => 'application/json'], '{"amount":"10.00","amount":"0.01","currency":"USD","external_order_id":"ord_1"}'),
             $params,
-            $this->getContext(),
+            $userContext,
         );
         self::assertSame(400, $rDupCreate->getStatusCode());
 
@@ -877,7 +880,7 @@ final class HostileAuditRegressionsTest extends TestCase
         $rDeep = $createAction->handle(
             $this->getRequest('POST', [], [], [], Record::fromArray($deep)),
             $params,
-            $this->getContext(),
+            $userContext,
         );
         self::assertSame(400, $rDeep->getStatusCode());
 
@@ -885,7 +888,7 @@ final class HostileAuditRegressionsTest extends TestCase
         $rTooBig = $createAction->handle(
             $this->makePsxRequest('POST', '/invoices', ['Content-Type' => 'application/json'], str_repeat('x', 1048577)),
             $params,
-            $this->getContext(),
+            $userContext,
         );
         self::assertSame(413, $rTooBig->getStatusCode());
         self::assertSame('close', $rTooBig->getHeader('Connection'));
@@ -906,7 +909,7 @@ final class HostileAuditRegressionsTest extends TestCase
         $rBadId = $getAction->handle(
             $this->getRequest('GET', ['id' => "inv_123\n"]),
             $params,
-            $this->getContext(),
+            $userContext,
         );
         self::assertSame(400, $rBadId->getStatusCode());
         self::assertSame('invalid_invoice_id', $rBadId->getBody()['code']);
@@ -960,9 +963,148 @@ final class HostileAuditRegressionsTest extends TestCase
         }
     }
 
+    public function testSecurityAuditClass3AuthIdorAndParameterOverrideRegressions(): void
+    {
+        $transport = new MockTransport();
+        $client = $this->makeLiveClient($transport);
+        $runtime = $this->makeRuntime($client);
+        $createAction = new CreateInvoiceAction($runtime);
+        $getAction = new GetInvoiceAction($runtime);
+        $params = new Parameters(['connection' => 'paymos']);
+
+        $anonContext = $this->makeUserContext(0, true);
+        $user42Context = $this->makeUserContext(42);
+
+        // Oversized > 1 MiB request from anonymous user hits 413 BEFORE 401 auth
+        $rAnonTooBig = $createAction->handle(
+            $this->makePsxRequest('POST', '/invoices', ['Content-Type' => 'application/json'], str_repeat('z', 1048577)),
+            $params,
+            $anonContext,
+        );
+        self::assertSame(413, $rAnonTooBig->getStatusCode());
+        self::assertSame('close', $rAnonTooBig->getHeader('Connection'));
+
+        // Anonymous callers rejected with 401 authentication_required on both actions
+        $rAnonCreate = $createAction->handle(
+            $this->makePsxRequest('POST', '/invoices', ['Content-Type' => 'application/json'], '{"amount":"10.00","currency":"USD","external_order_id":"ord_1"}'),
+            $params,
+            $anonContext,
+        );
+        self::assertSame(401, $rAnonCreate->getStatusCode());
+        self::assertSame('authentication_required', $rAnonCreate->getBody()['code']);
+
+        $rAnonGet = $getAction->handle(
+            $this->getRequest('GET', ['id' => 'inv_secret_99']),
+            $params,
+            $anonContext,
+        );
+        self::assertSame(401, $rAnonGet->getStatusCode());
+        self::assertSame('authentication_required', $rAnonGet->getBody()['code']);
+        self::assertCount(0, $transport->requests);
+
+        // Cross-user GetInvoiceAction IDOR returns 403 and leaks zero invoice fields
+        $transport->enqueue(new HttpResponse(200, ['Content-Type' => 'application/json'], json_encode([
+            'invoice_id'  => 'inv_victim_99',
+            'status'      => 'paid',
+            'is_final'    => true,
+            'is_test'     => false,
+            'payment_url' => 'https://pay.paymos.io/i/inv_victim_99',
+            'order'       => ['client_id' => '99', 'amount' => '999.00', 'currency' => 'USD'],
+        ], JSON_THROW_ON_ERROR)));
+        $rIdor = $getAction->handle(
+            $this->getRequest('GET', ['id' => 'inv_victim_99']),
+            $params,
+            $user42Context,
+        );
+        self::assertSame(403, $rIdor->getStatusCode());
+        self::assertSame('application/problem+json; charset=utf-8', $rIdor->getHeader('Content-Type'));
+        self::assertSame('nosniff', $rIdor->getHeader('X-Content-Type-Options'));
+        self::assertSame('no-store', $rIdor->getHeader('Cache-Control'));
+        self::assertSame('forbidden_invoice_access', $rIdor->getBody()['code']);
+        $idorJson = json_encode($rIdor->getBody(), JSON_THROW_ON_ERROR);
+        self::assertStringNotContainsString('inv_victim_99', $idorJson);
+        self::assertStringNotContainsString('999.00', $idorJson);
+
+        // Tampered project_id, customer_fee_percent, and client_id fail closed with 403
+        foreach ([
+            ['payload' => ['amount' => '10.00', 'currency' => 'USD', 'external_order_id' => 'o1', 'project_id' => 'prj_evil'], 'code' => 'forbidden_project_id'],
+            ['payload' => ['amount' => '10.00', 'currency' => 'USD', 'external_order_id' => 'o2', 'customer_fee_percent' => 0], 'code' => 'forbidden_customer_fee_percent'],
+            ['payload' => ['amount' => '10.00', 'currency' => 'USD', 'external_order_id' => 'o3', 'client_id' => '99'], 'code' => 'forbidden_client_id'],
+        ] as $case) {
+            $rTamper = $createAction->handle(
+                $this->getRequest('POST', [], [], [], Record::fromArray($case['payload'])),
+                $params,
+                $user42Context,
+            );
+            self::assertSame(403, $rTamper->getStatusCode());
+            self::assertSame($case['code'], $rTamper->getBody()['code']);
+        }
+        self::assertCount(1, $transport->requests);
+
+        // Action-level customer_fee_percent pins the fee and rejects mismatched caller values
+        $feeParams = new Parameters(['connection' => 'paymos', 'customer_fee_percent' => 5]);
+        $rFeeMismatch = $createAction->handle(
+            $this->getRequest('POST', [], [], [], Record::fromArray([
+                'amount'               => '10.00',
+                'currency'             => 'USD',
+                'external_order_id'    => 'o_fee_bad',
+                'customer_fee_percent' => 0,
+            ])),
+            $feeParams,
+            $user42Context,
+        );
+        self::assertSame(403, $rFeeMismatch->getStatusCode());
+        self::assertSame('forbidden_customer_fee_percent', $rFeeMismatch->getBody()['code']);
+
+        // Long 128-char external_order_id is user-prefixed and clamped cleanly to 128 Unicode scalars
+        $longOrder = str_repeat('a', 128);
+        $expectedScoped = 'u42_' . str_repeat('a', 124);
+        $transport->enqueue(new HttpResponse(201, ['Content-Type' => 'application/json'], json_encode([
+            'invoice_id'        => 'inv_long_scoped',
+            'project_id'        => 'prj_audit_1',
+            'status'            => 'awaiting_client',
+            'is_final'          => false,
+            'is_test'           => false,
+            'external_order_id' => $expectedScoped,
+            'order'             => ['client_id' => '42', 'amount' => '10.00', 'currency' => 'USD'],
+        ], JSON_THROW_ON_ERROR)));
+        $rScoped = $createAction->handle(
+            $this->getRequest('POST', [], [], [], Record::fromArray([
+                'amount'            => '10.00',
+                'currency'          => 'USD',
+                'external_order_id' => $longOrder,
+            ])),
+            $feeParams,
+            $user42Context,
+        );
+        self::assertSame(201, $rScoped->getStatusCode());
+        $sentScoped = json_decode($transport->requests[1]['body'], true, 16, JSON_THROW_ON_ERROR);
+        self::assertSame($expectedScoped, $sentScoped['external_order_id']);
+        self::assertSame(128, mb_strlen($sentScoped['external_order_id'], 'UTF-8'));
+        self::assertSame('42', $sentScoped['client_id']);
+        self::assertSame(5, $sentScoped['customer_fee_percent']);
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
+
+    private function makeUserContext(int $userId, bool $anonymous = false): Context
+    {
+        $base = $this->getContext();
+        $user = new User(
+            $anonymous,
+            $anonymous ? 0 : $userId,
+            $anonymous ? 0 : 1,
+            $anonymous ? 0 : 1,
+            $anonymous ? 0 : 1,
+            $anonymous ? '' : "User{$userId}",
+            $anonymous ? '' : "user{$userId}@example.com",
+            0,
+        );
+
+        return new Context(34, 'http://127.0.0.1', $base->getApp(), $user);
+    }
 
     private function makeLiveClient(MockTransport $transport): PaymosClient
     {

@@ -8,6 +8,7 @@ use Fusio\Engine\ActionAbstract;
 use Fusio\Engine\ContextInterface;
 use Fusio\Engine\Form\BuilderInterface;
 use Fusio\Engine\Form\ElementFactoryInterface;
+use Fusio\Engine\Model\UserInterface;
 use Fusio\Engine\ParametersInterface;
 use Fusio\Engine\Request\HttpRequestContext;
 use Fusio\Engine\RequestInterface;
@@ -63,6 +64,18 @@ final class GetInvoiceAction extends ActionAbstract
                 );
             }
 
+            $allowUnauthenticated = $configuration->get('allow_unauthenticated') === true;
+            $authenticatedUserId = self::resolveAuthenticatedUserId($context->getUser());
+            if (!$allowUnauthenticated && $authenticatedUserId === null) {
+                return $this->problemResponse(
+                    PaymosProblemDetails::fromError(
+                        401,
+                        'authentication_required',
+                        'An authenticated Fusio user is required to fetch a Paymos invoice.',
+                    )
+                );
+            }
+
             $invoiceId = self::extractInvoiceId($request);
             if ($invoiceId === null) {
                 return $this->problemResponse(
@@ -71,6 +84,37 @@ final class GetInvoiceAction extends ActionAbstract
             }
 
             $invoice = $client->getInvoice($invoiceId);
+
+            $allowCrossUser = $configuration->get('allow_cross_user_invoice_access') === true;
+            if (!$allowCrossUser) {
+                $ownerClientId = null;
+                if (
+                    isset($invoice['order'])
+                    && is_array($invoice['order'])
+                    && isset($invoice['order']['client_id'])
+                    && is_string($invoice['order']['client_id'])
+                ) {
+                    $trimmedOwner = trim($invoice['order']['client_id']);
+                    if ($trimmedOwner !== '') {
+                        $ownerClientId = $trimmedOwner;
+                    }
+                }
+
+                if (
+                    $authenticatedUserId === null
+                    || $ownerClientId === null
+                    || !hash_equals($authenticatedUserId, $ownerClientId)
+                ) {
+                    return $this->problemResponse(
+                        PaymosProblemDetails::fromError(
+                            403,
+                            'forbidden_invoice_access',
+                            'You do not have permission to access this Paymos invoice.',
+                        )
+                    );
+                }
+            }
+
             $scrubbed = PaymosRedactor::redactObject($invoice, $client->config()->secretValues());
 
             return $this->response->build(
@@ -114,6 +158,20 @@ final class GetInvoiceAction extends ActionAbstract
                 PaymosProblemDetails::fromError(500, 'internal_error', 'Unexpected error while fetching Paymos invoice.')
             );
         }
+    }
+
+    private static function resolveAuthenticatedUserId(mixed $user): ?string
+    {
+        if (!$user instanceof UserInterface || $user->isAnonymous()) {
+            return null;
+        }
+        $id = $user->getId();
+        if ($id <= 0) {
+            return null;
+        }
+        $trimmed = trim((string) $id);
+
+        return $trimmed !== '' ? $trimmed : null;
     }
 
     private static function extractInvoiceId(RequestInterface $request): ?string

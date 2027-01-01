@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/fusio-adapter-paymos",
-  "source_commit": "32df83930b2902617bc413d1bc0ea1e0c403aefb",
-  "version": "1.0.3"
+  "source_commit": "520eb4d088cf2bb4fed22756ec728cd70ad84d68",
+  "version": "1.0.4"
 }

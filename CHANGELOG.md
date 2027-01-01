@@ -4,6 +4,10 @@ All notable changes to `paymos/fusio-adapter-paymos` are documented in this file
 
 ## [Unreleased]
 
+## [1.0.3] - 2027-01-01
+
+- fix(fusio-adapter-paymos): require payment auth on GET /v1/rates and parameterize unsigned route error
+
 ## [1.0.2] - 2027-01-01
 
 - fix(plugins): sync fusio contract routes, exclude lume CHANGELOG from deno fmt, gate reqnroll NuGet publish
